@@ -1,0 +1,12 @@
+define DNS_ADDRESS = 9.9.9.9
+
+table inet sb_gate {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oif "lo" accept
+    ip daddr $DNS_ADDRESS udp dport 53 accept
+    ip daddr $DNS_ADDRESS tcp dport 53 accept
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } reject
+    ip6 daddr { ::1, 64:ff9b::/96, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } reject
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "sandbox-agent-tools",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.311",
+    "@earendil-works/pi-coding-agent": "1.4.0"
+  }
+}

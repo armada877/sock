@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "socket": {
+      "command": "{{NODE}}",
+      "args": ["{{MAIN}}", "mcp", "--session", "{{SESSION}}"]
+    }
+  }
+}

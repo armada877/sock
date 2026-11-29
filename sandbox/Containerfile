@@ -1,0 +1,49 @@
+FROM docker.io/library/node:26.8.2-bookworm-slim@sha256:6e685d638c472d81fdf86b944e3487f0d3b5e747d5099f936d4d2256cd1201d5 AS base
+ENV DEBIAN_FRONTEND=noninteractive
+
+FROM base AS proxy
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tinyproxy-bin=1.11.1-2.1+deb12u1 socat=1.7.4.4-2 nftables=1.0.6-2+deb12u2 \
+ && rm -rf /var/lib/apt/lists/*
+COPY proxy/tinyproxy.conf /etc/tinyproxy/tinyproxy.conf
+COPY proxy/filter /etc/tinyproxy/filter
+COPY proxy/start.sh /usr/local/bin/start-proxy
+COPY --chmod=755 proxy/gate-init.sh /usr/local/bin/gate-init
+COPY proxy/gate.nft /etc/gate.nft
+COPY proxy/llm-filter.mjs /usr/local/share/llm-filter.mjs
+RUN mkdir /sock && chown nobody:nogroup /sock
+USER nobody
+ENTRYPOINT ["/usr/local/bin/start-proxy"]
+
+FROM base AS agent
+ARG GO_SHA256=ecbadb99091a3f46e31f5f934b068b1864eafa7995211b39eaddf76996045fe5
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git=1:2.39.5-0+deb12u3 socat=1.7.4.4-2 ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/go.tgz https://go.dev/dl/go1.27.2.linux-amd64.tar.gz \
+ && echo "${GO_SHA256}  /tmp/go.tgz" | sha256sum -c - \
+ && tar -C /usr/local -xzf /tmp/go.tgz \
+ && rm /tmp/go.tgz
+COPY agent-tools /opt/agent-tools
+RUN cd /opt/agent-tools && npm ci --omit=dev
+ARG HC_VERSION
+ARG HC_SHA256
+COPY herdr-core /usr/bin/herdr-core
+RUN echo "${HC_SHA256}  /usr/bin/herdr-core" | sha256sum -c - \
+ && ln -s herdr-core /usr/bin/hc
+RUN test "$(hc --version)" = "hc ${HC_VERSION}"
+COPY socket.tar /tmp/socket.tar
+RUN mkdir -p /opt/socket \
+ && tar -C /opt/socket -xf /tmp/socket.tar \
+ && rm /tmp/socket.tar \
+ && cd /opt/socket && npm ci
+COPY --chmod=755 claude-sandbox /usr/local/bin/claude-sandbox
+RUN mkdir /opt/sandbox-bin && ln -s /usr/local/bin/claude-sandbox /opt/sandbox-bin/claude
+COPY entrypoint.sh /usr/local/bin/sandbox-entrypoint
+COPY setup.sh /usr/local/bin/sandbox-setup
+RUN userdel -r node 2>/dev/null; useradd --create-home --uid 1000 --shell /bin/bash agent \
+ && mkdir -p /work /logs && chown agent:agent /work /logs
+ENV PATH=/opt/sandbox-bin:/opt/agent-tools/node_modules/.bin:/usr/local/go/bin:$PATH
+USER agent
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/sandbox-entrypoint"]

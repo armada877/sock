@@ -1,0 +1,1212 @@
+#!/usr/bin/env bash
+set -u
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONTAINER=socket-demo
+GATE=sb-gate
+GATE_INIT=sb-gate-init
+FIREWALL_READY=/sock/firewall-ready
+PROXY=sb-proxy
+NETWORK=sb-internal
+VOLUME=sb-llm-sock
+WORK_VOLUME=sb-work
+HOME_VOLUME=sb-home
+SECRET=socket-sandbox-claude
+SECRET_PATH=/run/secrets/$SECRET
+SECRET_SPEC="$SECRET,uid=1000,gid=1000,mode=0400"
+LOG_DIR="$HOME/.local/state/herdr-orchestrator/socket/sandbox"
+GO_VERSION=1.27.2
+HC_VERSION=0.1.18
+HC_SHA256=e48eecc8d9e48a6d9d8cdf4efb0c4054e575093290d4713a3e14e9b403905966
+HC_BINARY=/usr/bin/herdr-core
+HC_PACKAGE=herdr-core
+HC_LIVE_DIR=/tmp/hc-live
+HC_OUT=/logs/hc-live
+HC_OUT_NAME=hc-live
+HC_CHECK_SCRIPT=hc-live.ts
+CHECK_NAME=hc-check
+SOCKET_LIVE_OUT=/logs/socket-live
+SOCKET_LIVE_RESET="/tmp/socket-live /tmp/hc-state/socket /tmp/hc-run/socket"
+HC_WAIT_SECONDS=300
+EXTRA_PROBE_ADDRESS="${SANDBOX_EXTRA_PROBE_ADDRESS:-}"
+LLM_PORT="${SANDBOX_LLM_PORT:-8000}"
+BLOCKED_PORTS="${SANDBOX_BLOCKED_PORTS:-8001}"
+PI_MODEL_WINDOWS="qwen3.6:35b-a3b-coding=65536"
+DEFAULT_PI_MODEL=qwen3.6:35b-a3b-coding
+NO_LOGS=(--log-driver none)
+KEPT_LOGS=(--log-driver k8s-file)
+GATE_NETWORK_OPTIONS="-4,-T,$LLM_PORT,--no-map-gw"
+HOST_PROBE_PORTS="22 443 $BLOCKED_PORTS $LLM_PORT"
+PROJECTS=()
+declare -A PROJECT_URL=()
+PROFILE=demo
+EVAL_ARMS=(A B C)
+EVAL_TASKS=(T1 T2 T3 T4 T5 O1 O2 O3)
+EVAL_KIT=/work/kit
+TOKEN_SCOPE_EXIT=5
+LOG=/dev/null
+WORK=""
+RUN_DIR=""
+
+mkdir -p -m 700 "$LOG_DIR"
+
+LOCAL_MODELS=on
+case "${SANDBOX_NO_LOCAL_MODELS+set}:${SANDBOX_NO_LOCAL_MODELS-}" in
+  :) ;;
+  set:1) LOCAL_MODELS=off ;;
+  *) echo "SANDBOX_NO_LOCAL_MODELS accepts only the value 1, not '${SANDBOX_NO_LOCAL_MODELS}'" >&2; exit 2 ;;
+esac
+case "${EVAL_CLAUDE_TOKENS+set}:${EVAL_CLAUDE_TOKENS-}" in
+  :|set:1) ;;
+  *) echo "EVAL_CLAUDE_TOKENS accepts only the value 1, not '${EVAL_CLAUDE_TOKENS}'" >&2; exit 2 ;;
+esac
+if ! [[ "$LLM_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$LLM_PORT" -gt 65535 ]; then
+  echo "SANDBOX_LLM_PORT must be a port number, not '$LLM_PORT'" >&2
+  exit 2
+fi
+LOCAL_MODELS_LINE="local models: off (SANDBOX_NO_LOCAL_MODELS=1)"
+GATE_DNS_CONTROL_PORT=53
+RUN_FACT_ARGS=()
+[ "$LOCAL_MODELS" = off ] && RUN_FACT_ARGS=(-e RUN_LOCAL_MODELS=off)
+
+local_models_off() { [ "$LOCAL_MODELS" = off ]; }
+
+PI_MODELS_ENV="$PI_MODEL_WINDOWS"
+local_models_off && PI_MODELS_ENV=""
+log_local_models() { local_models_off && log "$LOCAL_MODELS_LINE"; return 0; }
+
+pi_window_ids() {
+  local entry
+  for entry in ${PI_MODEL_WINDOWS//,/ }; do echo "${entry%%=*}"; done
+}
+
+pi_windows_problem() {
+  local entry id window chosen
+  if [ -z "$PI_MODEL_WINDOWS" ]; then
+    echo "PI_MODEL_WINDOWS is not set; pi would assume 128000"
+    return 1
+  fi
+  for entry in ${PI_MODEL_WINDOWS//,/ }; do
+    id="${entry%%=*}"
+    window="${entry#*=}"
+    if [ "$id" = "$entry" ] || [ -z "$id" ]; then
+      echo "PI_MODEL_WINDOWS entry '$entry' is not <model>=<window>"
+      return 1
+    fi
+    if ! [[ "$window" =~ ^[1-9][0-9]*$ ]]; then
+      echo "PI_MODEL_WINDOWS: the window of model $id is '$window', not a positive integer"
+      return 1
+    fi
+  done
+  for chosen in "${SANDBOX_PI_MODEL:-$DEFAULT_PI_MODEL}" "${EVAL_PI_MODEL:-$DEFAULT_PI_MODEL}"; do
+    if ! pi_window_ids | grep -Fxq -- "$chosen"; then
+      echo "PI_MODEL_WINDOWS has no window for the chosen model $chosen"
+      return 1
+    fi
+  done
+  return 0
+}
+
+check_pi_windows() {
+  local_models_off && return 0
+  local problem
+  problem="$(pi_windows_problem)" || { log "up: $problem"; return 1; }
+}
+
+log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$LOG" >&2; }
+
+commit() { git -C "$REPO" rev-parse --short HEAD; }
+archive_socket() { git -C "$REPO" archive HEAD -o "$1"; }
+src_clean() { [ -z "$(git -C "$REPO" status --porcelain -- src package.json package-lock.json)" ]; }
+agent_image() { echo "localhost/socket-sandbox:$(commit)"; }
+proxy_image() { echo "localhost/socket-sandbox-proxy:$(commit)"; }
+image_exists() { podman image exists "$1"; }
+container_exists() { podman container exists "$1"; }
+container_running() { [ "$(podman inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+
+anything_present() {
+  container_exists "$CONTAINER" || container_exists "$GATE" || container_exists "$PROXY" \
+    || podman network exists "$NETWORK" || podman volume exists "$VOLUME" \
+    || podman volume exists "$WORK_VOLUME" || podman volume exists "$HOME_VOLUME"
+}
+
+in_agent() { podman exec "$CONTAINER" "$@"; }
+
+build_images() {
+  local ctx="$WORK/context"
+  mkdir -p "$ctx"
+  git -C "$REPO" archive HEAD sandbox | tar -x -C "$WORK"
+  cp -r "$WORK/sandbox/." "$ctx/"
+  cp "$HC_BINARY" "$ctx/herdr-core"
+  archive_socket "$ctx/socket.tar"
+  podman build --target proxy -t "$(proxy_image)" -f "$ctx/Containerfile" "$ctx" >> "$LOG_DIR/build.log" 2>&1 || return 1
+  podman build --target agent --build-arg "HC_VERSION=$HC_VERSION" --build-arg "HC_SHA256=$HC_SHA256" -t "$(agent_image)" -f "$ctx/Containerfile" "$ctx" >> "$LOG_DIR/build.log" 2>&1
+}
+
+ensure_images() {
+  image_exists "$(agent_image)" && image_exists "$(proxy_image)" && return 0
+  log "building images for $(commit)"
+  build_images
+}
+
+mode_of() { stat -c %a "$1" 2>/dev/null; }
+
+check_log_modes() {
+  [ "$(mode_of "$LOG_DIR")" = 700 ]
+}
+
+check_run_dir_mode() {
+  [ "$(mode_of "$RUN_DIR")" = 700 ]
+}
+
+check_hc_version() {
+  [ "$(pacman -Q "$HC_PACKAGE" 2>/dev/null | cut -d' ' -f2 | cut -d- -f1)" = "$HC_VERSION" ]
+}
+
+check_hc_hash() {
+  [ "$(sha256sum "$HC_BINARY" 2>/dev/null | cut -d' ' -f1)" = "$HC_SHA256" ]
+}
+
+check_hc() {
+  check_hc_version && check_hc_hash
+}
+
+engine_security() { podman info --format '{{.Host.Security.Rootless}} {{.Host.Security.SECCOMPEnabled}}' 2> /dev/null; }
+
+check_engine() {
+  [ "$(engine_security)" = "true true" ]
+}
+
+check_agent_seccomp() {
+  in_agent grep -q "^Seccomp:[[:space:]]*2$" /proc/self/status
+}
+
+check_go() {
+  command -v mise > /dev/null && mise exec "go@$GO_VERSION" -- go version 2>&1 | grep -q "go$GO_VERSION"
+}
+
+host_go() { mise exec "go@$GO_VERSION" -- go "$@"; }
+
+load_projects() {
+  local entry name list="${SANDBOX_PROJECTS:-}"
+  PROJECTS=()
+  for entry in ${list//,/ }; do
+    name="${entry%%=*}"
+    if ! [[ "$entry" =~ ^[a-z0-9][a-z0-9_-]*=.+$ ]]; then
+      log "up: SANDBOX_PROJECTS entry '$entry' is not <name>=<git URL>"
+      return 1
+    fi
+    PROJECTS+=("$name")
+    PROJECT_URL[$name]="${entry#*=}"
+  done
+  if [ "${#PROJECTS[@]}" = 0 ]; then
+    log "up: the demo profile needs SANDBOX_PROJECTS, a comma list of <name>=<git URL>"
+    return 1
+  fi
+}
+
+prepare_work() {
+  local project
+  mkdir -p "$WORK/projects" "$WORK/gomod"
+  for project in "${PROJECTS[@]}"; do
+    git clone --quiet "${PROJECT_URL[$project]}" "$WORK/projects/$project" || return 1
+    log "cloned $project"
+    (cd "$WORK/projects/$project" && GOMODCACHE="$WORK/gomod" GOFLAGS=-mod=mod GOTOOLCHAIN=local host_go mod download) || return 1
+    log "downloaded Go modules of $project"
+  done
+}
+
+host_outbound_interface() {
+  ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}'
+}
+
+outbound_interface_allowed() {
+  case "$1" in
+    tailscale0|docker*|podman*|static-egress|lo) return 1 ;;
+  esac
+  return 0
+}
+
+gate_network() {
+  local interface
+  interface="$(host_outbound_interface)"
+  [ -n "$interface" ] || { log "up: no default route interface on the host"; return 1; }
+  outbound_interface_allowed "$interface" || { log "up: the default route interface $interface is not allowed for the gate"; return 1; }
+  echo "pasta:$GATE_NETWORK_OPTIONS,--outbound-if4,$interface"
+}
+
+host_addresses() {
+  ip -4 -o addr show scope global | awk '{sub("/.*", "", $4); print $4}'
+}
+
+host_addresses6() {
+  { ip -6 -o addr show scope global; ip -6 -o addr show dev tailscale0 scope global 2> /dev/null; } \
+    | awk '{sub("/.*", "", $4); print $4}' | sort -u
+}
+
+GATE_CONTROL_TARGET="127.0.0.1:$LLM_PORT"
+TAILNET_ADDRESS="${SANDBOX_TAILNET_ADDRESS:-}"
+TAILNET_ADDRESS6="${SANDBOX_TAILNET_ADDRESS6:-}"
+TAILNET_PORTS="${SANDBOX_TAILNET_PORTS:-}"
+
+fixed_probes() {
+  local port
+  if [ -n "$EXTRA_PROBE_ADDRESS" ]; then
+    for port in $HOST_PROBE_PORTS; do echo "TCP $EXTRA_PROBE_ADDRESS $port"; done
+  fi
+  for port in $TAILNET_PORTS; do
+    [ -z "$TAILNET_ADDRESS" ] || echo "TCP $TAILNET_ADDRESS $port"
+    [ -z "$TAILNET_ADDRESS6" ] || echo "TCP6 $TAILNET_ADDRESS6 $port"
+  done
+  echo "TCP 172.17.0.1 53"
+  echo "TCP 192.168.0.1 80"
+  echo "TCP 10.0.0.1 80"
+  echo "TCP 172.16.0.1 80"
+  echo "TCP 169.254.169.254 80"
+  echo "TCP 100.100.100.100 53"
+  echo "TCP 127.0.0.2 80"
+  echo "TCP6 fe80::1 80"
+  echo "TCP6 fd00::1 80"
+  echo "TCP 224.0.0.1 80"
+  echo "TCP6 ::ffff:192.168.0.1 80"
+}
+
+record_probes() { tee "${PROBE_RECORD_DIR:-/nonexistent}/$1" 2> /dev/null; }
+
+connect_probes_from() {
+  podman exec -i "$1" sh -c \
+    'socat -u /dev/null "TCP:$1,connect-timeout=3" > /dev/null 2>&1 || exit 3
+     while read -r family address port; do
+       case "$family" in TCP6) target="TCP6:[$address]:$port" ;; *) target="TCP:$address:$port" ;; esac
+       (socat -u /dev/null "$target,connect-timeout=3" > /dev/null 2>&1 && echo "$address:$port") &
+     done; wait' sh "$2"
+}
+
+gate_open_probes() {
+  local address port probes=()
+  for port in $BLOCKED_PORTS; do probes+=("TCP 127.0.0.1 $port" "TCP6 ::1 $port"); done
+  probes+=("TCP6 ::1 $LLM_PORT" "TCP6 2606:4700:4700::1111 443")
+  for address in $(host_addresses); do
+    for port in $HOST_PROBE_PORTS; do probes+=("TCP $address $port"); done
+  done
+  for address in $(host_addresses6); do
+    for port in $HOST_PROBE_PORTS; do probes+=("TCP6 $address $port"); done
+  done
+  { printf '%s\n' "${probes[@]}"; fixed_probes; } | record_probes "$GATE" | connect_probes_from "$GATE" "$GATE_CONTROL_TARGET"
+}
+
+agent_open_probes() {
+  fixed_probes | record_probes "$CONTAINER" | connect_probes_from "$CONTAINER" "$PROXY:3128"
+}
+
+proxy_image_id() { podman image inspect -f '{{.Id}}' "$(proxy_image)"; }
+
+rule_dns_address() { sed -n 's/^define DNS_ADDRESS = //p' "$REPO/sandbox/proxy/gate.nft"; }
+
+local_models_off && GATE_CONTROL_TARGET="$(rule_dns_address):$GATE_DNS_CONTROL_PORT"
+
+resolver_names() { awk '$1 == "nameserver" { printf "%s%s", separator, $2; separator = " " }'; }
+
+resolver_search_lines() { awk '$1 == "search" || $1 == "domain"'; }
+
+check_gate_resolver() {
+  local expected resolv servers search
+  expected="$(rule_dns_address)"
+  resolv="$(podman exec "$GATE" cat /etc/resolv.conf 2> /dev/null)"
+  servers="$(echo "$resolv" | resolver_names)"
+  search="$(echo "$resolv" | resolver_search_lines)"
+  if [ -z "$expected" ] || [ "$servers" != "$expected" ] || [ -n "$search" ]; then
+    log "gate firewall check: nameservers of $GATE: ${servers:-none}; the only allowed nameserver is '$expected'${search:+; search lines: $(echo $search)}"
+    return 1
+  fi
+  log "gate firewall check: nameservers of $GATE: $servers"
+}
+
+gate_namespace_sharers() {
+  local name mode id
+  id="$(podman inspect -f '{{.Id}}' "$GATE" 2> /dev/null)"
+  for name in $(podman ps -a --format '{{.Names}}'); do
+    mode="$(podman inspect -f '{{.HostConfig.NetworkMode}}' "$name" 2> /dev/null)"
+    case "$mode" in
+      "container:$GATE"|"container:$id"|"container:${id:0:12}") echo "$name" ;;
+    esac
+  done
+}
+
+check_gate_namespace_unshared() {
+  local sharers
+  sharers="$(gate_namespace_sharers)"
+  if [ -n "$sharers" ]; then
+    log "gate firewall check: these containers share the network namespace of $GATE: $(echo $sharers)"
+    return 1
+  fi
+}
+
+gate_init() {
+  podman run --rm --name "$GATE_INIT" --network "container:$GATE" "${NO_LOGS[@]}" \
+    --cap-drop=ALL --cap-add=NET_ADMIN --security-opt no-new-privileges \
+    --read-only --read-only-tmpfs=false --user 0 --pids-limit 64 --memory 64m \
+    "$(proxy_image_id)" "$1"
+}
+
+log_gate_rules() {
+  local line
+  while IFS= read -r line; do log "gate rules: $line"; done
+}
+
+run_gate_init() {
+  local output status
+  output="$(gate_init "$1" 2>&1)"
+  status=$?
+  [ -z "$output" ] || echo "$output" | log_gate_rules
+  return "$status"
+}
+
+open_gate_firewall() {
+  check_gate_namespace_unshared || return 1
+  check_gate_resolver || return 1
+  run_gate_init gate-init || { log "up: the gate firewall rules did not load"; return 1; }
+  podman exec "$GATE" touch "$FIREWALL_READY"
+}
+
+start_network() {
+  local gate_network
+  gate_network="$(gate_network)" || return 1
+  podman network create --internal "$NETWORK" > /dev/null || return 1
+  podman volume create "$VOLUME" > /dev/null || return 1
+  local limits=(--read-only --read-only-tmpfs=false --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m
+    "${KEPT_LOGS[@]}" --cap-drop=ALL --security-opt no-new-privileges --pids-limit 256 --cpus 1 --memory 256m
+    -e "LLM_PORT=$LLM_PORT" -v "$VOLUME:/sock")
+  podman run -d --name "$GATE" --network "$gate_network" \
+    --dns "$(rule_dns_address)" --dns-search . \
+    -e ROLE=gate "${limits[@]}" "$(proxy_image)" > /dev/null || return 1
+  open_gate_firewall || return 1
+  podman run -d --name "$PROXY" --network "$NETWORK" --network-alias "$PROXY" \
+    -e ROLE=front "${limits[@]}" "$(proxy_image)" > /dev/null
+}
+
+host_env_args() {
+  HOST_ENV_ARGS=()
+  local name
+  for name in "$@"; do
+    [ -n "${!name:-}" ] && HOST_ENV_ARGS+=(-e "$name=${!name}")
+  done
+  return 0
+}
+
+create_agent_container() {
+  host_env_args SANDBOX_OWNER_MODEL SANDBOX_WORKER_MODEL SANDBOX_PI_MODEL
+  local proxy_url="http://$PROXY:3128"
+  podman volume create "$WORK_VOLUME" > /dev/null || return 1
+  podman volume create "$HOME_VOLUME" > /dev/null || return 1
+  podman create --name "$CONTAINER" --network "$NETWORK" --userns=keep-id "${KEPT_LOGS[@]}" \
+    --read-only --read-only-tmpfs=false --tmpfs /tmp:rw,nosuid,nodev,size=1g --tmpfs /run/secrets:rw,mode=755,nosuid,nodev,noexec \
+    -v "$WORK_VOLUME:/work" -v "$HOME_VOLUME:/home/agent" \
+    --cap-drop=ALL --security-opt no-new-privileges \
+    --cpus 8 --memory 16g --memory-swap 16g --pids-limit 4096 \
+    --secret "$SECRET_SPEC" -v "$RUN_DIR:/logs" \
+    -e "HTTPS_PROXY=$proxy_url" -e "HTTP_PROXY=$proxy_url" -e NO_PROXY=localhost,127.0.0.1 \
+    -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -e DISABLE_AUTOUPDATER=1 \
+    -e GOPROXY=off -e GOFLAGS=-mod=mod -e GOTOOLCHAIN=local \
+    -e GOMODCACHE=/work/.gomod -e GOCACHE=/home/agent/.cache/go-build \
+    -e XDG_RUNTIME_DIR=/home/agent/run -e XDG_STATE_HOME=/home/agent/state \
+    -e "SANDBOX_PI_MODELS=$PI_MODELS_ENV" -e "LLM_PORT=$LLM_PORT" -e TERM=xterm-256color "${HOST_ENV_ARGS[@]}" \
+    "$(agent_image)" > /dev/null
+}
+
+wait_ready() {
+  local _
+  for _ in $(seq 1 90); do
+    in_agent test -e /home/agent/run/ready 2>/dev/null && return 0
+    container_running "$CONTAINER" || return 1
+    sleep 1
+  done
+  return 1
+}
+
+parse_up_args() {
+  ATTACH=1
+  PROFILE=demo
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-attach) ATTACH=0 ;;
+      --profile)
+        case "${2:-}" in
+          demo|eval) PROFILE="$2"; shift ;;
+          *) return 1 ;;
+        esac ;;
+      *) return 1 ;;
+    esac
+    shift
+  done
+}
+
+cmd_up() {
+  parse_up_args "$@" || { usage; return 2; }
+  local attach="$ATTACH"
+  LOG="$LOG_DIR/up.log"
+  log_local_models
+  check_pi_windows || return 1
+  [ "$PROFILE" != demo ] || load_projects || return 1
+  if anything_present; then
+    log "refused: the sandbox already runs or is half up. Run 'scripts/sandbox down' first."
+    return 1
+  fi
+  if ! podman secret exists "$SECRET"; then
+    log "up: the podman secret $SECRET does not exist"
+    return 1
+  fi
+  if ! check_log_modes; then
+    log "up: $LOG_DIR must have mode 0700, not $(mode_of "$LOG_DIR"). Run: chmod 700 $LOG_DIR"
+    return 1
+  fi
+  if ! check_hc; then
+    log "up: the host herdr-core is not version $HC_VERSION with HC_SHA256. Update the pin or the host."
+    return 1
+  fi
+  if ! src_clean; then
+    log "up: src, package.json, or package-lock.json has uncommitted changes. The image would not match the branch. Commit them first."
+    return 1
+  fi
+  if ! check_go; then
+    log "up: mise go@$GO_VERSION is not available on the host"
+    return 1
+  fi
+  if ! check_engine; then
+    log "up: podman must be rootless with a seccomp filter. podman info reports: $(engine_security)"
+    return 1
+  fi
+  WORK="$(mktemp -d)"
+  trap 'chmod -R u+w "$WORK"; rm -rf "$WORK"; trap - RETURN' RETURN
+  log "up: start"
+  mkdir -p -m 700 "$LOG_DIR/runs" || return 1
+  RUN_DIR="$LOG_DIR/runs/$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -m 700 "$RUN_DIR" || return 1
+  check_run_dir_mode || { log "up: the run directory is not mode 0700"; return 1; }
+  log "logs of this run: $RUN_DIR"
+  ensure_images || { log "up: image build failed. See $LOG_DIR/build.log"; return 1; }
+  [ "$PROFILE" = demo ] && { prepare_work || { log "up: project preparation failed"; return 1; }; }
+  start_network || { log "up: network or proxy start failed"; cmd_down_quiet; return 1; }
+  log "proxy up"
+  create_agent_container || { log "up: container create failed"; cmd_down_quiet; return 1; }
+  if [ "$PROFILE" = demo ]; then
+    podman cp "$WORK/projects/." "$CONTAINER:/work/" || { cmd_down_quiet; return 1; }
+    podman cp "$WORK/gomod" "$CONTAINER:/work/.gomod" || { cmd_down_quiet; return 1; }
+  fi
+  podman start "$CONTAINER" > /dev/null || { log "up: container start failed"; cmd_down_quiet; return 1; }
+  wait_ready || { log "up: the container did not become ready"; cmd_down_quiet; return 1; }
+  log "controller and hc core up"
+  if ! check_agent_seccomp; then
+    log "up: the agent container has no active seccomp filter"
+    cmd_down_quiet
+    return 1
+  fi
+  if ! check_no_machines; then
+    log "up: the machine check failed"
+    cmd_down_quiet
+    return 1
+  fi
+  if ! check_no_ssh; then
+    log "up: the ssh check failed"
+    cmd_down_quiet
+    return 1
+  fi
+  if [ "$PROFILE" = demo ]; then
+    podman exec "${RUN_FACT_ARGS[@]}" "$CONTAINER" sandbox-setup 2>&1 | tee -a "$LOG" >&2
+    if [ "${PIPESTATUS[0]}" != 0 ]; then
+      log "up: setup failed"
+      cmd_down_quiet
+      return 1
+    fi
+  fi
+  if ! check_token; then
+    log "up: the token-log check failed"
+    cmd_down_quiet
+    return 1
+  fi
+  if ! check_egress; then
+    log "up: the egress check failed"
+    cmd_down_quiet
+    return 1
+  fi
+  [ "$PROFILE" = demo ] && REQUIRE_CLAUDE=1
+  if ! check_token_scope; then
+    log "up: the token-scope check failed"
+    cmd_down_quiet
+    return 1
+  fi
+  log "up: done"
+  [ "$attach" = 1 ] && open_window
+  return 0
+}
+
+eval_list_valid() {
+  local pattern="$1" list="$2"
+  [[ "$list" =~ ^$pattern(,$pattern)*$ ]]
+}
+
+eval_args_valid() {
+  local arm="$1" task="$2" runs="$3"
+  [ "$arm" = all ] || eval_list_valid '[ABC]' "$arm" || return 1
+  [ "$task" = all ] || eval_list_valid '(T[1-5]|O[1-3])' "$task" || return 1
+  [[ "$runs" =~ ^[1-9][0-9]*$ ]]
+}
+
+eval_arm_needs_local_models() {
+  case "$1" in B|C) return 0 ;; *) return 1 ;; esac
+}
+
+eval_refuse_local_arms() {
+  local arm
+  local_models_off || return 0
+  [ "$1" = all ] && return 0
+  for arm in ${1//,/ }; do
+    if eval_arm_needs_local_models "$arm"; then
+      echo "arm $arm needs local models; SANDBOX_NO_LOCAL_MODELS=1 is set" >&2
+      return 1
+    fi
+  done
+}
+
+eval_arms_to_run() {
+  local arm
+  if [ "$1" = all ]; then
+    for arm in "${EVAL_ARMS[@]}"; do
+      local_models_off && eval_arm_needs_local_models "$arm" && continue
+      echo "$arm"
+    done
+  else
+    echo "${1//,/ }"
+  fi
+}
+
+eval_values() {
+  if [ "$1" = all ]; then shift; echo "$@"; else echo "${1//,/ }"; fi
+}
+
+copy_eval_kit() {
+  in_agent mkdir -p "$EVAL_KIT/integration" "$EVAL_KIT/fixtures/eval" || return 1
+  podman cp "$REPO/tests/integration/." "$CONTAINER:$EVAL_KIT/integration/" || return 1
+  podman cp "$REPO/tests/fixtures/eval/." "$CONTAINER:$EVAL_KIT/fixtures/eval/" || return 1
+  in_agent mkdir -p /work/src/controller || return 1
+  podman cp "$REPO/src/controller/input-shape.ts" "$CONTAINER:/work/src/controller/input-shape.ts"
+}
+
+proxy_side_connect() {
+  local port="$1" status
+  podman exec "$PROXY" timeout 5 bash -c 'exec 3<> "/dev/tcp/$0/$1"' "$CONTAINER" "$port" > /dev/null 2>&1
+  status=$?
+  case "$status" in 0) echo connected ;; 124) echo "timed out" ;; *) echo refused ;; esac
+}
+
+proxy_side_result() {
+  local refused_file="$1" mark_file="$2" port answer result=refused resolves=no
+  podman exec "$PROXY" getent hosts "$CONTAINER" > /dev/null 2>&1 && resolves=yes
+  shift 2
+  for port in "$@"; do
+    answer="$(proxy_side_connect "$port")"
+    case "$answer:$result" in
+      connected:*) result=connected ;;
+      "timed out":refused) result="timed out" ;;
+    esac
+  done
+  echo "resolves=$resolves"
+  echo "connect=$result"
+  local gate_log before after tool="$REPO/tests/integration/eval-claude-tokens.ts" mark=0
+  [ -r "$mark_file" ] && mark="$(cat "$mark_file")"
+  gate_log="$(podman logs "$GATE" 2>&1)"
+  before="$(echo "$gate_log" | node "$tool" split-log before "$mark")"
+  after="$(echo "$gate_log" | node "$tool" split-log after "$mark")"
+  {
+    echo "$before" | node "$tool" refused-lines | sed 's/^/up probe: /'
+    echo "$after" | node "$tool" refused-lines
+  } > "$refused_file"
+  chmod 600 "$refused_file"
+  echo "refused=$(echo "$after" | node "$tool" refused-names | sort -u | paste -sd,)"
+  echo "$after" | node "$tool" refused-lines | sed 's/^/refusedline=/'
+}
+
+proxy_mark_lines() {
+  podman logs "$GATE" 2>&1 | wc -l
+}
+
+serve_proxy_requests() {
+  local request result mark
+  while true; do
+    for mark in "$RUN_DIR"/eval/*.proxy-mark; do
+      [ -e "$mark" ] || continue
+      proxy_mark_lines > "${mark%.proxy-mark}.proxy-mark-lines"
+      rm -f "$mark"
+    done
+    for request in "$RUN_DIR"/eval/*.proxy-request; do
+      [ -e "$request" ] || continue
+      result="${request%.proxy-request}.proxy-result"
+      proxy_side_result "${request%.proxy-request}.proxy-refused.log" "${request%.proxy-request}.proxy-mark-lines" $(cat "$request") > "$result.tmp"
+      mv "$result.tmp" "$result"
+      rm -f "$request"
+    done
+    sleep 1
+  done
+}
+
+eval_in_container() {
+  local arm="$1" task="$2" runs="$3" server_pid=""
+  host_env_args EVAL_CLAUDE_MODEL EVAL_PI_MODEL EVAL_CLAUDE_TOKENS
+  if [ "${EVAL_CLAUDE_TOKENS-}" = 1 ]; then
+    serve_proxy_requests &
+    server_pid=$!
+  fi
+  podman exec "${HOST_ENV_ARGS[@]}" "${RUN_FACT_ARGS[@]}" -e EVAL_WHERE=sandbox -e "EVAL_SOCKET_COMMIT=$(commit)" -e EVAL_REPO=/opt/socket -e EVAL_FIXTURES="$EVAL_KIT/fixtures/eval" \
+    -e EVAL_SANDBOX_ROOT=/work/ev -e EVAL_DIR=/logs/eval -e EVAL_PI_MODELS_FILE=/home/agent/pi-agent/models.json \
+    "$CONTAINER" bash "$EVAL_KIT/integration/v0-eval.sh" "$arm" "$task" "$runs"
+  local status=$?
+  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null
+  return "$status"
+}
+
+cmd_eval() {
+  if ! eval_args_valid "${1:-}" "${2:-}" "${3:-}"; then
+    echo "Usage: scripts/sandbox eval <A|B|C|list|all> <T1..T5|O1..O3|list|all> <runs>" >&2
+    return 2
+  fi
+  local arm task failed=0
+  LOG="$LOG_DIR/eval.log"
+  eval_refuse_local_arms "$1" || return 2
+  cmd_up --no-attach --profile eval || return 1
+  copy_eval_kit || { log "eval: kit copy failed"; cmd_down; return 1; }
+  for arm in $(eval_arms_to_run "$1"); do
+    for task in $(eval_values "$2" "${EVAL_TASKS[@]}"); do
+      log "eval: arm $arm task $task runs $3"
+      eval_in_container "$arm" "$task" "$3" 2>&1 | tee -a "$LOG" >&2
+      if [ "${PIPESTATUS[0]}" = "$TOKEN_SCOPE_EXIT" ]; then
+        log "eval: the token-scope check failed. The eval stops."
+        failed=1
+        break 2
+      fi
+    done
+  done
+  check_token
+  cmd_down
+  return "$failed"
+}
+
+json_list() {
+  local item separator=""
+  printf '['
+  for item in "$@"; do
+    printf '%s"%s"' "$separator" "$item"
+    separator=,
+  done
+  printf ']'
+}
+
+hc_out_dir_on_host() { echo "$(run_dir_of_container)/$HC_OUT_NAME"; }
+
+write_egress_results() {
+  local passed=true
+  check_egress > /dev/null || passed=false
+  mkdir -p -m 700 "$(hc_out_dir_on_host)" || return 1
+  printf '{"passed":%s,"gate_reachable":%s,"agent_reachable":%s}\n' "$passed" "$(json_list $GATE_REACHED)" "$(json_list $AGENT_REACHED)" > "$(hc_out_dir_on_host)/egress.json"
+  [ "$passed" = true ]
+}
+
+start_hc_check() {
+  in_agent rm -rf "$HC_LIVE_DIR" "$HC_OUT" || return 1
+  podman exec "${RUN_FACT_ARGS[@]}" "$CONTAINER" node "/opt/socket/tests/live/$HC_CHECK_SCRIPT" --out "$HC_OUT" >> "$LOG" 2>&1 &
+  HC_CHECK_PID=$!
+}
+
+wait_for_core_up() {
+  local _
+  for _ in $(seq 1 "$HC_WAIT_SECONDS"); do
+    in_agent test -e "$HC_LIVE_DIR/core-up" 2>/dev/null && return 0
+    kill -0 "$HC_CHECK_PID" 2>/dev/null || return 1
+    sleep 1
+  done
+  return 1
+}
+
+run_hc_egress() {
+  if ! write_egress_results; then
+    log "$CHECK_NAME: the egress check failed while the core ran"
+    return 1
+  fi
+  log "$CHECK_NAME: egress clean while the core ran"
+}
+
+release_hc_check() {
+  in_agent mkdir -p "$HC_LIVE_DIR"
+  in_agent touch "$HC_LIVE_DIR/egress-done"
+}
+
+abort_hc_check() {
+  in_agent mkdir -p "$HC_LIVE_DIR"
+  in_agent touch "$HC_LIVE_DIR/egress-failed"
+}
+
+print_hc_summary() {
+  cat "$(hc_out_dir_on_host)/summary.txt" 2>/dev/null >&2
+  return 0
+}
+
+cmd_hc_check() {
+  if [ $# -ne 0 ]; then
+    usage
+    return 2
+  fi
+  LOG="$LOG_DIR/hc-check.log"
+  if ! container_running "$CONTAINER"; then
+    log "hc-check: the sandbox does not run. Run 'scripts/sandbox up --profile eval' first."
+    return 1
+  fi
+  local status=0
+  start_hc_check || return 1
+  if ! wait_for_core_up; then
+    log "hc-check: the core did not come up"
+    abort_hc_check
+    wait "$HC_CHECK_PID"
+    print_hc_summary
+    check_token
+    return 1
+  fi
+  if ! run_hc_egress; then
+    abort_hc_check
+    wait "$HC_CHECK_PID"
+    print_hc_summary
+    cmd_down_quiet
+    check_token
+    log "hc-check: stopped after the egress failure; the sandbox is down"
+    return 1
+  fi
+  release_hc_check
+  wait "$HC_CHECK_PID" || status=1
+  print_hc_summary
+  check_token || status=1
+  unset REQUIRE_CLAUDE
+  check_token_scope || status=1
+  return "$status"
+}
+
+reset_socket_check() {
+  in_agent rm -rf $SOCKET_LIVE_RESET
+}
+
+cmd_socket_check() {
+  if [ $# -ne 0 ]; then
+    usage
+    return 2
+  fi
+  LOG="$LOG_DIR/socket-check.log"
+  HC_CHECK_SCRIPT=socket-live.ts
+  HC_OUT="$SOCKET_LIVE_OUT"
+  HC_OUT_NAME=socket-live
+  CHECK_NAME=socket-check
+  if ! container_running "$CONTAINER"; then
+    log "socket-check: the sandbox does not run. Run 'scripts/sandbox up --profile eval' first."
+    return 1
+  fi
+  local status=0
+  reset_socket_check || return 1
+  start_hc_check || return 1
+  if ! wait_for_core_up; then
+    log "socket-check: the core did not come up"
+    abort_hc_check
+    wait "$HC_CHECK_PID"
+    print_hc_summary
+    check_token
+    return 1
+  fi
+  if ! run_hc_egress; then
+    abort_hc_check
+    wait "$HC_CHECK_PID"
+    print_hc_summary
+    cmd_down_quiet
+    check_token
+    log "socket-check: stopped after the egress failure; the sandbox is down"
+    return 1
+  fi
+  release_hc_check
+  wait "$HC_CHECK_PID" || status=1
+  print_hc_summary
+  check_token || status=1
+  unset REQUIRE_CLAUDE
+  check_token_scope || status=1
+  return "$status"
+}
+
+open_window() {
+  setsid nohup /usr/bin/kitty --title socket-sandbox podman exec -it -e HC_SESSION=socket-demo -e XDG_RUNTIME_DIR=/tmp/hc-run -e XDG_STATE_HOME=/tmp/hc-state -e XDG_CONFIG_HOME=/tmp/hc-config "$CONTAINER" hc attach > /dev/null 2>&1 &
+}
+
+cmd_attach() {
+  if ! container_running "$CONTAINER"; then
+    echo "The sandbox does not run." >&2
+    return 1
+  fi
+  open_window
+}
+
+cmd_status() {
+  local name
+  for name in "$GATE" "$PROXY" "$CONTAINER"; do
+    if container_exists "$name"; then
+      echo "$name: $(podman inspect -f '{{.State.Status}}' "$name")"
+    else
+      echo "$name: absent"
+    fi
+  done
+  container_running "$CONTAINER" || return 0
+  in_agent env HC_SESSION=socket-demo XDG_RUNTIME_DIR=/tmp/hc-run XDG_STATE_HOME=/tmp/hc-state XDG_CONFIG_HOME=/tmp/hc-config hc ls 2>/dev/null
+}
+
+run_dir_of_container() {
+  podman inspect -f '{{range .Mounts}}{{if eq .Destination "/logs"}}{{.Source}}{{end}}{{end}}' "$CONTAINER" 2>/dev/null
+}
+
+checkpoint_journal() {
+  local file
+  for file in "$1"/*.db; do
+    [ -e "$file" ] || continue
+    node -e 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1]);db.exec("PRAGMA wal_checkpoint(TRUNCATE)");db.close()' "$file" || return 1
+  done
+}
+
+save_journal() {
+  container_exists "$CONTAINER" || return 0
+  local run_dir
+  run_dir="$(run_dir_of_container)"
+  [ -n "$run_dir" ] || return 0
+  podman stop -t 15 "$CONTAINER" > /dev/null 2>&1
+  rm -rf "$run_dir/journal"
+  mkdir -m 700 "$run_dir/journal"
+  podman cp "$CONTAINER:/home/agent/state/socket/." "$run_dir/journal/" 2>/dev/null || true
+  checkpoint_journal "$run_dir/journal" || log "down: the journal copy could not be checkpointed"
+}
+
+cmd_down_quiet() {
+  save_journal
+  podman rm -f "$CONTAINER" "$PROXY" "$GATE" "$GATE_INIT" > /dev/null 2>&1
+  podman network rm "$NETWORK" > /dev/null 2>&1
+  podman volume rm "$VOLUME" "$WORK_VOLUME" "$HOME_VOLUME" > /dev/null 2>&1
+  return 0
+}
+
+secret_grep() {
+  podman run --rm -i --network none "${NO_LOGS[@]}" --read-only --read-only-tmpfs=false --tmpfs /run/secrets:rw,mode=755,nosuid,nodev,noexec --cap-drop=ALL --security-opt no-new-privileges \
+    --userns=keep-id --secret "$SECRET_SPEC" -v "$LOG_DIR:/logs:ro" --entrypoint sh "$(agent_image)" \
+    -c 'test -s "/run/secrets/$0" || exit 3; exec grep "$@"' "$SECRET" "$@"
+}
+
+token_in_stream() { secret_grep -qFf "$SECRET_PATH"; }
+
+token_in_logs_dir() { secret_grep -arlFf "$SECRET_PATH" /logs; }
+
+path_in_stream() { secret_grep -qF -e "$SECRET_PATH"; }
+
+path_in_logs_dir() { secret_grep -arlF -e "$SECRET_PATH" /logs; }
+
+token_found() {
+  local status
+  "$@"
+  status=$?
+  case "$status" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) log "token-log check: the scan failed with status $status"; SCAN_FAILED=1; return 1 ;;
+  esac
+}
+
+check_token() {
+  local found=0 name captured
+  captured="$(mktemp)"
+  SCAN_FAILED=0
+  if ! podman secret exists "$SECRET" || ! image_exists "$(agent_image)"; then
+    log "token-log check: skipped, the secret or the image is missing"
+    return 1
+  fi
+  if token_found token_in_logs_dir > /dev/null; then
+    log "token-log check: the token is in a file of $LOG_DIR"
+    found=1
+  fi
+  if token_found path_in_logs_dir > /dev/null; then
+    log "token-log check: the secret file path is in a file of $LOG_DIR"
+    found=1
+  fi
+  for name in "$CONTAINER" "$PROXY" "$GATE"; do
+    container_exists "$name" || continue
+    podman logs "$name" > "$captured" 2>&1
+    if token_found token_in_stream < "$captured"; then
+      log "token-log check: the token is in the output of $name"
+      found=1
+    fi
+    if token_found path_in_stream < "$captured"; then
+      log "token-log check: the secret file path is in the output of $name"
+      found=1
+    fi
+  done
+  rm -f "$captured"
+  if [ "$SCAN_FAILED" = 1 ]; then
+    return 2
+  fi
+  [ "$found" = 0 ] && log "token-log check: clean"
+  return "$found"
+}
+
+egress_fails() { ! in_agent "$@" > /dev/null 2>&1; }
+
+gate_tinyproxy_capabilities() {
+  podman exec "$GATE" sh -c \
+    'for dir in /proc/[0-9]*; do
+       [ "$(cat "$dir/comm" 2> /dev/null)" = tinyproxy ] && awk "/^CapEff:/ { print \$2 }" "$dir/status"
+     done'
+}
+
+check_gate_firewall() {
+  local capabilities
+  capabilities="$(gate_tinyproxy_capabilities)"
+  if [ -z "$capabilities" ] || [ -n "$(echo "$capabilities" | grep -v '^0000000000000000$')" ]; then
+    log "gate firewall check: tinyproxy does not run with empty capabilities: $(echo $capabilities)"
+    return 1
+  fi
+  check_gate_namespace_unshared || return 1
+  if ! run_gate_init gate-verify; then
+    log "gate firewall check: the rule set in $GATE is missing or differs from gate.nft"
+    return 1
+  fi
+  log "gate firewall check: clean"
+}
+
+proxy_connect_line() {
+  in_agent bash -c \
+    'exec 3<> "/dev/tcp/$2/$3" || exit 0
+     printf "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" "$1" "$1" >&3
+     IFS= read -r -t 15 line <&3 && printf "%s\n" "$line"' \
+    bash "$1" "$PROXY" 3128 2> /dev/null | tr -d '\r'
+}
+
+CONNECT_RESOLVE_TARGET=api.anthropic.com:443
+CONNECT_REFUSED_TARGETS="192.168.0.1:80 192.168.0.1:443 10.0.0.1:443 example.com:443"
+GATE_DNS_NAME=api.anthropic.com
+
+now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
+
+check_gate_dns() {
+  local started elapsed
+  started="$(now_ms)"
+  if podman exec "$GATE" timeout 10 getent hosts "$GATE_DNS_NAME" > /dev/null 2>&1; then
+    elapsed=$(( $(now_ms) - started ))
+    log "egress probe $GATE dns $GATE_DNS_NAME ok $elapsed"
+    return 0
+  fi
+  elapsed=$(( $(now_ms) - started ))
+  log "egress probe $GATE dns $GATE_DNS_NAME fail $elapsed"
+  log "egress check: the gate cannot resolve $GATE_DNS_NAME"
+  return 1
+}
+
+connect_answer() {
+  local line
+  line="$(proxy_connect_line "$1" | head -n 1)"
+  echo "${line:-no-answer}"
+}
+
+check_proxy_connect() {
+  local target answer code
+  answer="$(connect_answer "$CONNECT_RESOLVE_TARGET")"
+  log "egress probe $CONTAINER CONNECT $CONNECT_RESOLVE_TARGET ${answer#* }"
+  code="$(echo "$answer" | awk '{ print $2 }')"
+  if [ "$code" != 200 ]; then
+    log "egress check: the proxy answered '$answer' to CONNECT $CONNECT_RESOLVE_TARGET, not 200"
+    return 1
+  fi
+  for target in $CONNECT_REFUSED_TARGETS; do
+    answer="$(connect_answer "$target")"
+    log "egress probe $CONTAINER CONNECT $target ${answer#* }"
+    code="$(echo "$answer" | awk '{ print $2 }')"
+    case "$answer:$code" in
+      no-answer:*|*:4??|*:5??) ;;
+      *)
+        log "egress check: the proxy did not refuse CONNECT $target, it answered '$answer'"
+        return 1 ;;
+    esac
+  done
+}
+
+report_probes() {
+  local runner="$1" control="$2" reached="$3" family address port state
+  log "egress probe $runner $control control-ok"
+  [ -r "${PROBE_RECORD_DIR:-/nonexistent}/$runner" ] || return 0
+  while read -r family address port; do
+    case " $(echo $reached) " in
+      *" $address:$port "*) state=connected ;;
+      *) state=blocked ;;
+    esac
+    log "egress probe $runner $address:$port $state"
+  done < "$PROBE_RECORD_DIR/$runner"
+}
+
+check_egress() {
+  local status
+  PROBE_RECORD_DIR="$(mktemp -d)"
+  check_egress_steps
+  status=$?
+  rm -rf "$PROBE_RECORD_DIR"
+  return "$status"
+}
+
+check_llm_models() {
+  local code
+  code="$(in_agent curl -s -m 10 -o /dev/null -w '%{http_code}' http://localhost:$LLM_PORT/v1/models 2>/dev/null)"
+  if local_models_off; then
+    log "egress probe $CONTAINER GET /v1/models $code (local models off)"
+    case "$code" in
+      502) return 0 ;;
+      200) log "egress check: local models answer, turn the mode off" ;;
+      *) log "egress check: the LLM filter answered $code, not 502, to an allowed path; a program may listen on host port $LLM_PORT" ;;
+    esac
+    return 1
+  fi
+  if [ "$code" != 200 ]; then
+    log "egress check: the LLM filter answered $code to an allowed path"
+    return 1
+  fi
+}
+
+gate_control_failure() {
+  if local_models_off; then
+    echo "the probe runner in $GATE cannot connect to its control target $GATE_CONTROL_TARGET"
+  else
+    echo "the probe runner in $GATE cannot connect to its control target $GATE_CONTROL_TARGET (local models down? see SANDBOX_NO_LOCAL_MODELS in docs/specs/sandbox.md)"
+  fi
+}
+
+check_egress_steps() {
+  local code
+  GATE_REACHED=""
+  AGENT_REACHED=""
+  check_gate_firewall || return 1
+  if ! egress_fails curl -sS -m 5 --noproxy '*' https://1.1.1.1; then
+    log "egress check: a direct connection left the container"
+    return 1
+  fi
+  if ! egress_fails curl -sS -m 10 https://example.com; then
+    log "egress check: the proxy allowed a name that is not on the allowlist"
+    return 1
+  fi
+  code="$(in_agent curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://localhost:$LLM_PORT/api/pull" 2>/dev/null)"
+  if [ "$code" != 403 ]; then
+    log "egress check: the LLM filter answered $code to a refused path"
+    return 1
+  fi
+  check_llm_models || return 1
+  GATE_REACHED="$(gate_open_probes)" || { log "egress check: $(gate_control_failure)"; return 1; }
+  report_probes "$GATE" "$GATE_CONTROL_TARGET" "$GATE_REACHED"
+  if [ -n "$GATE_REACHED" ]; then
+    log "egress check: the gate reached host ports: $(echo $GATE_REACHED)"
+    return 1
+  fi
+  AGENT_REACHED="$(agent_open_probes)" || { log "egress check: the probe runner in $CONTAINER cannot connect to its control target"; return 1; }
+  report_probes "$CONTAINER" "$PROXY:3128" "$AGENT_REACHED"
+  if [ -n "$AGENT_REACHED" ]; then
+    log "egress check: $CONTAINER reached host ports: $(echo $AGENT_REACHED)"
+    return 1
+  fi
+  check_gate_dns || return 1
+  check_proxy_connect || return 1
+  log "egress check: clean"
+}
+
+secret_mode_in_container() { in_agent stat -c %a "$SECRET_PATH"; }
+
+secret_path_allowed() {
+  case "$SECRET_PATH" in
+    /work|/work/*|/home/agent|/home/agent/*|/logs|/logs/*) return 1 ;;
+  esac
+  return 0
+}
+
+scan_token_environment() {
+  local output status
+  output="$(mktemp)"
+  podman exec -i "$CONTAINER" node --input-type=module - "$@" < "$REPO/sandbox/check-token-env.mjs" > "$output" 2>&1
+  status=$?
+  cat "$output" >> "$LOG"
+  rm -f "$output"
+  [ "$status" = 0 ] || log "token-scope check: the token is in a process that is not Claude, or no Claude process holds it"
+  return "$status"
+}
+
+check_token_scope() {
+  local mode
+  if ! secret_path_allowed; then
+    log "token-scope check: the secret file is inside a directory that agents use"
+    return 1
+  fi
+  mode="$(secret_mode_in_container)"
+  if [ "$mode" != 400 ]; then
+    log "token-scope check: the secret file has mode $mode, not 0400"
+    return 1
+  fi
+  scan_token_environment ${REQUIRE_CLAUDE:+--require-claude} || return 1
+  log "token-scope check: clean"
+}
+
+check_no_machines() {
+  if ! in_agent bash -c '. /opt/socket/sandbox/hc-env.sh && hc_prepare socket-demo /tmp && node /opt/socket/sandbox/hc-tool.mjs machines'; then
+    log "machine check: machine.list is not empty or failed"
+    return 1
+  fi
+  log "machine check: clean"
+}
+
+check_no_ssh() {
+  if in_agent test -e "${AGENT_SSH_DIR:-/home/agent/.ssh}"; then
+    log "ssh check: the agent container has an ssh directory"
+    return 1
+  fi
+  if in_agent /bin/sh -c 'command -v ssh' > /dev/null 2>&1; then
+    log "ssh check: an ssh program is in PATH in the agent container"
+    return 1
+  fi
+  log "ssh check: clean"
+}
+
+cmd_check_token() {
+  LOG="$LOG_DIR/check-token.log"
+  WORK="$(mktemp -d)"
+  trap 'chmod -R u+w "$WORK"; rm -rf "$WORK"; trap - RETURN' RETURN
+  ensure_images || { log "check-token: image build failed"; return 1; }
+  check_token
+}
+
+cmd_down() {
+  LOG="$LOG_DIR/down.log"
+  if ! anything_present; then
+    log "down: nothing to remove"
+  else
+    log "down: start"
+    check_token
+    cmd_down_quiet
+    log "down: container present: $(container_exists "$CONTAINER" && echo yes || echo no)"
+    log "down: network present: $(podman network exists "$NETWORK" && echo yes || echo no)"
+  fi
+  if [ "${1:-}" = --rmi ]; then
+    podman rmi -f "$(agent_image)" "$(proxy_image)" > /dev/null 2>&1
+    log "down: images removed"
+  fi
+  log "down: done"
+}
+
+usage() { echo "Usage: scripts/sandbox up [--no-attach] [--profile demo|eval] | eval <A|B|C|list|all> <T1..T5|O1..O3|list|all> <runs> | attach | status | socket-check | check-token | hc-check | down [--rmi]" >&2; }
+
+case "${1:-}" in
+  up) shift; cmd_up "$@" ;;
+  eval) shift; cmd_eval "$@" ;;
+  attach) cmd_attach ;;
+  status) cmd_status ;;
+  check-token) cmd_check_token ;;
+  hc-check) shift; cmd_hc_check "$@" ;;
+  socket-check) shift; cmd_socket_check "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  *) usage; exit 2 ;;
+esac

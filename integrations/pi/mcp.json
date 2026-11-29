@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "socket": {
+      "command": "{{NODE}}",
+      "args": ["{{MAIN}}", "mcp", "--session", "{{SESSION}}"],
+      "exposure": "direct",
+      "env": {
+        "HC_TERMINAL_ID": "${HC_TERMINAL_ID}",
+        "XDG_RUNTIME_DIR": "${XDG_RUNTIME_DIR}"
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+CLAUDE_CODE_OAUTH_TOKEN="$(cat /run/secrets/socket-sandbox-claude)"
+export CLAUDE_CODE_OAUTH_TOKEN
+exec /opt/agent-tools/node_modules/.bin/claude "$@"

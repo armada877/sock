@@ -1,0 +1,11 @@
+[hypervisor]
+kind = "claude"
+
+[orchestrator]
+kind = "claude"
+
+[worker]
+kind = "pi"
+
+[assistant]
+kind = "claude"

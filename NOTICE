@@ -1,0 +1,15 @@
+Socket
+Copyright (c) 2026 Armaan Singh
+
+Socket has the MIT license. See LICENSE.
+
+One file in this repo is third-party material. It does not have the MIT
+license.
+
+File: tests/fixtures/hc/hc.openrpc.json
+Project: herdr-core
+Source: https://github.com/herdrdev/herdr-core
+Source file: schema/hc.openrpc.json
+Version: tag v0.1.18, commit 3965a46caae095a3ead01de237fa13955e52b8c6
+License: Apache License, Version 2.0. See tests/fixtures/hc/LICENSE.
+Changes: none. The file is an exact copy.

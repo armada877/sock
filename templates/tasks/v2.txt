@@ -1,0 +1,25 @@
+Socket task {{task_id}} from {{owner_name}}.
+Goal: {{goal}}
+Role: {{role}}
+Plan: {{plan_line}}
+Report: {{report_path}}
+Scope:
+{{scope}}
+Allowed writes:
+{{allowed_writes}}
+Constraints:
+{{constraints}}
+Required checks:
+{{required_checks}}
+Write your report to {{report_path}} before you end each turn. Replace the old content. Use this format:
+# <your name> report
+status: done | needs-input | failed | in-progress
+## Summary
+## Changes
+## Checks
+## Decisions
+## Questions
+## Follow-ups
+After you write it, call socket_report_submit with task_id {{task_id}}, the same status, report_path {{report_path}}, the first sentence of your Summary as summary, and one checks entry for each required check.
+Use done only when all required checks pass. Report only with the report file and socket_report_submit. Make each reversible choice inside the task yourself. List it under Decisions. Use needs-input only for the goal, the scope, wider access, or an accepted risk. Also use it for a deploy or an action that you cannot undo.
+Do not close the task. The owner closes it.

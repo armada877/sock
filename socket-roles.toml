@@ -1,0 +1,15 @@
+[hypervisor]
+kind = "claude"
+model = "opus"
+
+[orchestrator]
+kind = "claude"
+model = "opus"
+
+[worker]
+kind = "claude"
+model = "sonnet"
+
+[assistant]
+kind = "claude"
+model = "opus"
